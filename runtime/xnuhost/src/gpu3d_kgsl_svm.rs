@@ -1247,6 +1247,11 @@ const GUARD_BYTES: u64 = 1 << 20;
 /// Guards at most (each is real KGSL memory).
 const GUARDS_MAX: usize = 16;
 
+/// The chip id of the Adreno 740 (Galaxy S23, SM8550). A GPU page fault there is survived without a reset, so the
+/// faulting contexts are kept alive; on every other GPU they are cut off (on SM6125 a fault has been followed by a
+/// TrustZone reset).
+const ADRENO_740_CHIP_ID: u64 = 0x4305_0a00;
+
 /// Makes guard mappings: zero-filled KGSL SVM buffers at GPU addresses the GPU reads although no BO is there, so the
 /// read returns zeros instead of a translation fault (on SM6125 a fault has been followed by a TrustZone reset).
 #[derive(Clone)]
@@ -1257,12 +1262,14 @@ struct Guards {
     use_iocoherent: bool,
     va_start: u64,
     va_size: u64,
+    /// Guards may reach up to here when that is above the window's end (0: the window's end).
+    va_limit: u64,
 }
 
 impl Guards {
     /// Maps a guard around `addr` in a window no other mapping overlaps (1 MiB, 64 KiB, or the page); returns its range.
     fn map(&self, st: &mut State, addr: u64) -> Option<(u64, u64)> {
-        let va_end = self.va_start.checked_add(self.va_size)?.max(0x80_0000_0000);
+        let va_end = self.va_start.checked_add(self.va_size)?.max(self.va_limit);
         if addr < self.va_start || addr >= va_end || st.guards.len() >= GUARDS_MAX {
             return None;
         }
@@ -1329,16 +1336,15 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64, cut
         if (c.has_busy_work() || owns) && c.gpu_fault.is_none() {
             if cut_off {
                 c.gpu_fault = Some(addr);
-                cut.push(format!("{id} ({})", c.name));
-            } else {
-                cut.push(format!("{id} ({}) [kept alive]", c.name));
             }
+            cut.push(format!("{id} ({})", c.name));
         }
     }
     cut.sort();
     format!(
-        "slice {} ({owner}); submits refused from now on for {}",
+        "slice {} ({owner}); {} {}",
         slice.map_or_else(|| "-".to_owned(), |s| s.to_string()),
+        if cut_off { "submits refused from now on for" } else { "contexts kept alive:" },
         if cut.is_empty() { "none new".to_owned() } else { cut.join(", ") }
     )
 }
@@ -1405,7 +1411,7 @@ pub fn open(
             .collect();
         log(1, &format!("gpu: kgsl-svm: guards at GPU addresses read with no BO there: {}", made.join(", ")));
     }
-    let cut_off = renderer.probe.chip_id == 0x0601_0200;
+    let cut_off = renderer.probe.chip_id != ADRENO_740_CHIP_ID;
     watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, cut_off, guards);
     Ok(Box::new(renderer))
 }
@@ -1468,6 +1474,7 @@ pub fn open_with_dev(
         use_iocoherent,
         va_start: probe.va_start,
         va_size: probe.va_size,
+        va_limit: if probe.chip_id == ADRENO_740_CHIP_ID { 0x80_0000_0000 } else { 0 },
     };
     Ok(KgslSvm {
         dev,
@@ -4749,6 +4756,28 @@ mod tests {
         h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         assert_eq!(dev.inner.lock().unwrap().submits.len(), before);
         assert!(h.gpu.st().ctx[&2].gpu_fault.is_none());
+    }
+
+    #[test]
+    fn a_gpu_page_fault_keeps_the_contexts_alive_when_the_chip_survives_it() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        let mut h = Harness::new(dev.clone());
+        let (_sh, _va, q) = ctx_with_cmd_bo(&mut h);
+
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20, false);
+        assert!(what.contains("contexts kept alive: 1 (test)"), "{what}");
+        assert!(h.gpu.st().ctx[&1].gpu_fault.is_none());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        h.gpu.waiter.flush_all();
+
+        // Its next submit still reaches KGSL.
+        let before = dev.inner.lock().unwrap().submits.len();
+        h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert!(dev.inner.lock().unwrap().submits.len() > before);
     }
 
     #[test]
