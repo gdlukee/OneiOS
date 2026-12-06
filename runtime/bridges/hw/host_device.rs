@@ -363,7 +363,7 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["kalama"],
         config: &["panel-fallback=1080x2340@120"],
         env: NONE,
-        takeover: false,
+        takeover: true,
     },
 ];
 

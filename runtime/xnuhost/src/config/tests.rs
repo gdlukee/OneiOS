@@ -1615,7 +1615,7 @@ fn session_mode() {
 
     // The table: the S24 Ultra and the S26 Ultra allow it, no other row.
     for e in bhw::host_table() {
-        assert_eq!(e.takeover, e.name == "galaxy-s24-ultra" || e.name == "galaxy-s26-ultra", "{}", e.name);
+        assert_eq!(e.takeover, e.name == "galaxy-s24-ultra" || e.name == "galaxy-s26-ultra" || e.name == "galaxy-s23", "{}", e.name);
     }
 
     // hosted: the default, and the same config as no setting at all, on the S24 Ultra too.

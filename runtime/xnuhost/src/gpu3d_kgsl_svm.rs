@@ -1262,7 +1262,7 @@ struct Guards {
 impl Guards {
     /// Maps a guard around `addr` in a window no other mapping overlaps (1 MiB, 64 KiB, or the page); returns its range.
     fn map(&self, st: &mut State, addr: u64) -> Option<(u64, u64)> {
-        let va_end = self.va_start.checked_add(self.va_size)?;
+        let va_end = self.va_start.checked_add(self.va_size)?.max(0x80_0000_0000);
         if addr < self.va_start || addr >= va_end || st.guards.len() >= GUARDS_MAX {
             return None;
         }
@@ -1317,7 +1317,7 @@ fn parse_gpu_fault(line: &str, pid: u32) -> Option<u64> {
 
 /// Marks every context with work on the GPU (and the owner of `addr`'s slice) as having taken a GPU page fault at
 /// `addr`, so their submits are refused; returns a description for the log line.
-fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> String {
+fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64, cut_off: bool) -> String {
     let slice = addr.checked_sub(va_start).map(|o| o / slice_size);
     let mut owner = String::from("no context");
     let mut cut = Vec::new();
@@ -1327,8 +1327,12 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
             owner = format!("context {id} ({})", c.name);
         }
         if (c.has_busy_work() || owns) && c.gpu_fault.is_none() {
-            c.gpu_fault = Some(addr);
-            cut.push(format!("{id} ({})", c.name));
+            if cut_off {
+                c.gpu_fault = Some(addr);
+                cut.push(format!("{id} ({})", c.name));
+            } else {
+                cut.push(format!("{id} ({}) [kept alive]", c.name));
+            }
         }
     }
     cut.sort();
@@ -1344,7 +1348,7 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
 /// after such faults (`docs/gpu.md` 2.4e). Each fault gets one xnuhost line naming the slice's context, and the
 /// contexts with GPU work at that moment lose their device (their submits are refused), so a shader that read an
 /// unmapped address does not run again. A lasting tool as well: the faults land in `xnuhost.log` beside the GPU lines.
-fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64, guards: Guards) {
+fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64, cut_off: bool, guards: Guards) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut kmsg) = std::fs::File::open("/dev/kmsg") else { return };
     let _ = kmsg.seek(SeekFrom::End(0));
@@ -1365,7 +1369,7 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
             let Some(addr) = parse_gpu_fault(&line, pid) else { continue };
             let (what, guard) = {
                 let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                (note_gpu_fault(&mut g, addr, va_start, slice_size), guards.map(&mut g, addr))
+                (note_gpu_fault(&mut g, addr, va_start, slice_size, cut_off), guards.map(&mut g, addr))
             };
             let guard =
                 guard.map_or_else(|| "no guard".to_owned(), |(b, l)| format!("guard [0x{b:x}, +{} KiB)", l >> 10));
@@ -1401,7 +1405,8 @@ pub fn open(
             .collect();
         log(1, &format!("gpu: kgsl-svm: guards at GPU addresses read with no BO there: {}", made.join(", ")));
     }
-    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, guards);
+    let cut_off = renderer.probe.chip_id == 0x0601_0200;
+    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, cut_off, guards);
     Ok(Box::new(renderer))
 }
 
@@ -4732,7 +4737,7 @@ mod tests {
         // Context 1 has a submit on the GPU when the fault (outside every client's slice) is logged.
         h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
-        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20);
+        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20, true);
         assert!(what.starts_with("slice 7 (no context)"), "{what}");
         assert!(what.contains("1 (test)") && !what.contains("idle"), "{what}");
         *gate.0.lock().unwrap() = true;
